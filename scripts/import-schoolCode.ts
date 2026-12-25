@@ -15,11 +15,11 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const configs = [
 	{
 		targetYear: 2026,
+		// 2026年12月25日公表の確定版ExcelからUTF-8 CSVに変換。
 		fileNames: [
-			"20260825-mxt_chousa01-000011635_2-1.csv",
-			"20260825-mxt_chousa01-000011635_2-2.csv",
-			"20260825-mxt_chousa01-000011635_4.csv",
-			"20260825-mxt_chousa01-000011635_6.csv",
+			"20261225-mxt_chousa01-000011635_2.csv",
+			"20261225-mxt_chousa01-000011635_4.csv",
+			"20261225-mxt_chousa01-000011635_6.csv",
 		],
 	},
 ];
@@ -52,6 +52,8 @@ type SchoolCodeCsvRow = {
 };
 
 type SchoolCodeCsvObj = {
+	公表学校コード: string;
+	公表移行後学校コード: string | null;
 	学校コード: string;
 	学校種: SchoolTypeJa;
 	都道府県番号: PrefecturesJaShort;
@@ -73,6 +75,7 @@ async function importSchoolCode(targetYear: number, fileNames: string[]) {
 	);
 
 	const outputJson: OutputJson[] = [];
+	const allRows: SchoolCodeCsvObj[] = [];
 
 	for (const fileName of fileNames) {
 		const csvFilePath = path.resolve(
@@ -97,6 +100,10 @@ async function importSchoolCode(targetYear: number, fileNames: string[]) {
 						const schoolCodeDetail = schoolCodeAnalysis(data.学校コード);
 						rows.push({
 							...data,
+							公表学校コード: data.学校コード,
+							公表移行後学校コード: data.移行後の学校コード
+								? data.移行後の学校コード.slice(0, 13)
+								: null,
 							学校コード: schoolCodeDetail.schoolCode,
 							学校種: schoolCodeDetail.schoolType.japanese,
 							都道府県番号:
@@ -116,38 +123,65 @@ async function importSchoolCode(targetYear: number, fileNames: string[]) {
 			},
 		);
 
-		for (const item of schoolCodeCsvObj) {
-			// if (
-			// 	!(
-			// 		item.学校種 === "特別支援学校" ||
-			// 		item.学校種 === "小学校" ||
-			// 		item.学校種 === "中学校" ||
-			// 		item.学校種 === "義務教育学校"
-			// 	)
-			// )
-			// 	continue;
-
-			const SpecialNeedsSchool: OutputJson = {
-				id: item.学校コード,
-				idStartYear: Number(item.属性情報設定年月日.match(/^\d{4}/)?.[0]),
-				idEndYear:
-					Number(item.属性情報廃止年月日?.match(/^\d{4}/)?.[0]) - 1 || null,
-				institutionCategory: item.学校種,
-				prefecture: item.都道府県番号,
-				name: item.学校名, // .normalize("NFKC"), // 全角英数字を半角にする。
-				// address: item.学校所在地,
-				// isRecruitmentStopped: Boolean(item.属性情報廃止年月日),
-				institutionOwnership: item.設置区分,
-				nextId: item.移行後の学校コード,
-			};
-			outputJson.push(SpecialNeedsSchool);
-		}
-
+		allRows.push(...schoolCodeCsvObj);
 		console.log(`Import completed!`);
 	}
 
-	// JSON文字列に変換（整形あり）
-	const json = JSON.stringify(outputJson, null, 4);
+	// 末尾の検査数字を補正すると別の学校と重複することがある。
+	// 重複するグループだけ文科省の公表コードを保持する。
+	const correctedCounts = new Map<string, number>();
+	for (const row of allRows) {
+		correctedCounts.set(
+			row.学校コード,
+			(correctedCounts.get(row.学校コード) ?? 0) + 1,
+		);
+	}
+	const resolvedCodes = new Map<string, string>();
+	const usedIds = new Set<string>();
+	for (const row of allRows) {
+		const id =
+			(correctedCounts.get(row.学校コード) ?? 0) > 1
+				? row.公表学校コード
+				: row.学校コード;
+		if (resolvedCodes.has(row.公表学校コード) || usedIds.has(id)) {
+			throw new Error(`学校コードが重複しています: ${id}`);
+		}
+		resolvedCodes.set(row.公表学校コード, id);
+		usedIds.add(id);
+	}
+
+	for (const item of allRows) {
+		// if (
+		// 	!(
+		// 		item.学校種 === "特別支援学校" ||
+		// 		item.学校種 === "小学校" ||
+		// 		item.学校種 === "中学校" ||
+		// 		item.学校種 === "義務教育学校"
+		// 	)
+		// )
+		// 	continue;
+
+		const SpecialNeedsSchool: OutputJson = {
+			id: resolvedCodes.get(item.公表学校コード) ?? item.学校コード,
+			idStartYear: Number(item.属性情報設定年月日.match(/^\d{4}/)?.[0]),
+			idEndYear:
+				Number(item.属性情報廃止年月日?.match(/^\d{4}/)?.[0]) - 1 || null,
+			institutionCategory: item.学校種,
+			prefecture: item.都道府県番号,
+			name: item.学校名, // .normalize("NFKC"), // 全角英数字を半角にする。
+			// address: item.学校所在地,
+			// isRecruitmentStopped: Boolean(item.属性情報廃止年月日),
+			institutionOwnership: item.設置区分,
+			nextId: item.公表移行後学校コード
+				? (resolvedCodes.get(item.公表移行後学校コード) ??
+					item.移行後の学校コード)
+				: null,
+		};
+		outputJson.push(SpecialNeedsSchool);
+	}
+
+	// 学校ごとに1行に整形し、差分の確認とファイルサイズの削減を両立する。
+	const json = `[\n${outputJson.map((item) => JSON.stringify(item)).join(",\n")}\n]`;
 	// ファイルに書き込み
 	writeFileSync(outputFile, json, "utf-8");
 }
